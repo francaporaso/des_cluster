@@ -13,6 +13,7 @@ from tqdm import tqdm
 
 from lensing.funcs import eq2p2, cov_matrix, get_jackknife_kmeans
 from lensing.cg_config import CGConfig
+from lensing.io import read_lens_table
 
 # Monopole lensing profiles of compact groups using a simulated source catalog
 # (true shear, positions and redshift per source).
@@ -71,7 +72,7 @@ def footprint_mask(ra, dec, z, padding=1.0):
     return keep
 
 def read_lenses(zmin, zmax):
-    l = Table.read(cfg.lensname, memmap=True)
+    l = read_lens_table(cfg.lensname, cfg.lens_format)
     ra, dec, z = (cfg.lcols[k] for k in ('ra', 'dec', 'z'))
 
     missing = [col for col in (ra, dec, z, *cfg.CUTS) if col not in l.colnames]

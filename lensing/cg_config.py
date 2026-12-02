@@ -34,6 +34,7 @@ class CGConfig:
         self.PADDING = profile.get('footprint_padding', 1.0)
 
         self.lensname = str(Path(lenses['name']).expanduser())
+        self.lens_format = lenses.get('format', 'cg_dat')
         self.ZBINS = self._edges_to_bins(lenses['z_edges'], 'z_edges')
         self.CUTS = self._check_cuts(lenses.get('cuts', {}))
         self.lcols = self._check_columns(lenses['columns'], LENS_COLUMNS, 'lenses.columns')

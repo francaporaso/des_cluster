@@ -16,17 +16,32 @@ addnoise = false # add the intrinsic shape noise (eps1, eps2) to the shear
 footprint_padding = 1.0
 
 [lenses]
-name = '~/cats/Flagship/compact_groups.fits'
+name = '~/cats/Flagship/compact_groups.dat'
+format = 'cg_dat' # 'cg_dat' (plain text compact group catalog, see lensing/io.py) or 'fits'
 z_edges = [0.1, 0.2, 0.3] # one profile per redshift bin (z_low, z_high]
 
 [lenses.cuts]
 # optional cuts on any column of the lens catalog: colname = [min, max)
-# n_mem = [4, 10]
+# (integer columns: nmie = [4, 6] keeps groups with 4 and 5 members)
+# nmie = [4, 6] # number of members
+# radio = [0.0, 1.0] # angular radius [arcmin]
+# mu = [0.0, 26.0] # surface brightness
+# deltaz = [0.0, 1.0]
+# ddzeta = [0.0, 1.0]
+# frac_o = [0.0, 1.0]
+# sigmav = [0.0, 1000.0]
+# t_cross = [0.0, 1.0]
+# dij_median = [0.0, 100.0] # [kpc/h]
+# radiop = [0.0, 100.0] # [kpc/h]
+# mag1 = [-30.0, 0.0]
+# mag2 = [-30.0, 0.0]
+# rbri = [0.0, 30.0]
+# rfaint = [0.0, 30.0]
 
 [lenses.columns]
-ra = 'ra'
-dec = 'dec'
-z = 'z'
+ra = 'alcm'
+dec = 'delcm'
+z = 'zdcm'
 
 [sources]
 name = '~/cats/Flagship/flagship_sources.fits'
