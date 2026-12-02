@@ -1,0 +1,76 @@
+[run]
+sample = 'test'
+ncores = 32
+plot = false
+overwrite = true
+
+[profile]
+rin = 0.05 # Mpc/h
+rout = 5.0 # Mpc/h
+nbins = 15
+njk = 100
+jk_seed = 0 # seed of the k-means of the jackknife regions: same seed, same regions
+binning = 'log' # 'lin' or 'log'
+addnoise = false # add the intrinsic shape noise (eps1, eps2) to the shear
+# lenses whose disc of radius rout*padding is not fully covered by sources are removed
+footprint_padding = 1.0
+
+[lenses]
+name = '~/cats/Flagship/compact_groups.dat'
+format = 'cg_dat' # 'cg_dat' (plain text compact group catalog, see lensing/io.py) or 'fits'
+z_edges = [0.1, 0.2, 0.3] # one profile per redshift bin (z_low, z_high]
+
+[lenses.cuts]
+# optional cuts on any column of the lens catalog: colname = [min, max)
+# (integer columns: nmie = [4, 6] keeps groups with 4 and 5 members)
+# nmie = [4, 6] # number of members
+# radio = [0.0, 1.0] # angular radius [arcmin]
+# mu = [0.0, 26.0] # surface brightness
+# deltaz = [0.0, 1.0]
+# ddzeta = [0.0, 1.0]
+# frac_o = [0.0, 1.0]
+# sigmav = [0.0, 1000.0]
+# t_cross = [0.0, 1.0]
+# dij_median = [0.0, 100.0] # [kpc/h]
+# radiop = [0.0, 100.0] # [kpc/h]
+# mag1 = [-30.0, 0.0]
+# mag2 = [-30.0, 0.0]
+# rbri = [0.0, 30.0]
+# rfaint = [0.0, 30.0]
+
+[lenses.columns]
+ra = 'alcm'
+dec = 'delcm'
+z = 'zdcm'
+
+[sources]
+name = '~/cats/Flagship/flagship_sources.fits'
+# cache of the pixel -> rows index: built and saved on the first run, read afterwards.
+# delete it if the source file or [sources.healpix] change
+pix2idx = '~/cats/Flagship/pix2idx_flagship_nside128.npz'
+# shear convention: (e1, e2) = (s1 * gamma1, s2 * gamma2) must be in the standard convention
+# (gamma1 > 0 along RA). Check with a stack of massive halos: DSigma_t > 0 and DSigma_x ~ 0
+gamma_sign = [1, 1]
+dz_min = 0.1 # only sources with z_s > z_l + dz_min are used
+zmode = 'zsource' # 'zsource': redshift per source | 'photoz_bins': not implemented yet
+
+[sources.healpix]
+nside_col = 8192 # nside of the pixel column of the file (hpix_13_nest: order 13)
+nest = true # ordering of the pixel column: CosmoHub NESTED, cat_with_pix.py RING (false)
+nside = 128 # nside of the search, <= nside_col; lower than nside_col only if nest = true
+
+[sources.columns]
+ra = 'ra_gal'
+dec = 'dec_gal'
+redshift = 'true_redshift_gal'
+pix = 'hpix_13_nest'
+kappa = 'kappa'
+gamma1 = 'gamma1'
+gamma2 = 'gamma2'
+eps1 = 'eps1'
+eps2 = 'eps2'
+
+[cosmology]
+# Flagship 2
+h = 0.67
+Om0 = 0.319
