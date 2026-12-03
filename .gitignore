@@ -3,6 +3,8 @@
 *.png
 *.pdf
 *.dat
+*.hdf5
+*.slurm
 
 # Results folder
 results/
