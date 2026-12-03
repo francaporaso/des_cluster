@@ -1,5 +1,5 @@
 import numpy as np
-import toml
+import tomllib
 
 # ==== Input globals
 # read from config file
@@ -7,7 +7,8 @@ class Config:
 
     def __init__(self, configfile:str='lensing/config.toml'):
 
-        config = toml.load(configfile)
+        with open(configfile, 'rb') as f:
+            config = tomllib.load(f)
 
         self.lensname=config['catalog']['lenses']
         self.sourcename=config['catalog']['sources']
