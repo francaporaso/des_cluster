@@ -223,7 +223,7 @@ def partial_profile(inp):
     sin2p = np.sin(2.0*phi)
     et = -(e1*cos2p + e2*sin2p) * sigma_c
     ex = (e1*sin2p - e2*cos2p) * sigma_c
-    k  = catdata[cfg.scols['kappa']] * sigma_c
+    # k  = catdata[cfg.scols['kappa']] * sigma_c
 
     ndots = binspace(cfg.RIN, cfg.ROUT, cfg.NBINS+1)
     dig = np.digitize(np.rad2deg(rads)/DEGxMPC, ndots)
@@ -232,7 +232,7 @@ def partial_profile(inp):
     def binsum(w=None):
         return np.bincount(dig, weights=w, minlength=cfg.NBINS+2)[1:cfg.NBINS+1]
 
-    return binsum(k), binsum(et), binsum(ex), binsum()
+    return binsum(et), binsum(ex), binsum()
 
 def stacking(zmin, zmax):
 
@@ -252,7 +252,7 @@ def stacking(zmin, zmax):
         localNJK = int(cfg.NBINS**(3/2))
     print(f'>> Using NJK = {localNJK}')
 
-    sigma_num    = np.zeros((localNJK+1, cfg.NBINS))
+    # sigma_num    = np.zeros((localNJK+1, cfg.NBINS))
     dsigma_t_num = np.zeros((localNJK+1, cfg.NBINS))
     dsigma_x_num = np.zeros((localNJK+1, cfg.NBINS))
     n_bin        = np.zeros((localNJK+1, cfg.NBINS))
@@ -275,13 +275,13 @@ def stacking(zmin, zmax):
     # === calculating stack
 
     # reduce
-    kap, gt, gx, nbin = map(
+    gt, gx, nbin = map(
         lambda x: np.vstack(x),
         zip(*results_map)
     )
 
     # calculate sum over lenses
-    sigma_num[0,:]    = kap.sum(axis=0)
+    #sigma_num[0,:]    = kap.sum(axis=0)
     dsigma_t_num[0,:] = gt.sum(axis=0)
     dsigma_x_num[0,:] = gx.sum(axis=0)
     n_bin[0,:]        = nbin.sum(axis=0)
@@ -299,14 +299,14 @@ def stacking(zmin, zmax):
     )
     for j, k in enumerate(range(localNJK)):
         mask = (kidx!=k)
-        sigma_num[j+1,:]    = kap[mask].sum(axis=0)
+        #sigma_num[j+1,:]    = kap[mask].sum(axis=0)
         dsigma_t_num[j+1,:] = gt[mask].sum(axis=0)
         dsigma_x_num[j+1,:] = gx[mask].sum(axis=0)
         n_bin[j+1,:]        = nbin[mask].sum(axis=0)
 
     # profiles
     with np.errstate(divide='ignore', invalid='ignore'):
-        sigma    = sigma_num/n_bin
+        #sigma    = sigma_num/n_bin
         dsigma_t = dsigma_t_num/n_bin
         dsigma_x = dsigma_x_num/n_bin
 
@@ -359,21 +359,21 @@ def stacking(zmin, zmax):
 
     table = Table({
         'R':rbins,
-        'Sigma':sigma[0],
+        #'Sigma':sigma[0],
         'DSigma_t':dsigma_t[0],
         'DSigma_x':dsigma_x[0],
         'N_raw':n_bin[0]
     })
 
     cov_hdu = [
-        fits.ImageHDU(cov_matrix(sigma[1:,:]), name='cov_Sigma'),
+        #fits.ImageHDU(cov_matrix(sigma[1:,:]), name='cov_Sigma'),
         fits.ImageHDU(cov_matrix(dsigma_t[1:,:]), name='cov_DSigma_t'),
         fits.ImageHDU(cov_matrix(dsigma_x[1:,:]), name='cov_DSigma_x'),
         fits.ImageHDU(cov_matrix(n_bin[1:,:]), name='cov_N_raw'),
     ]
 
     jack_hdu = [
-        fits.ImageHDU(sigma[1:localNJK+1, :], name='jack_Sigma'),
+        #fits.ImageHDU(sigma[1:localNJK+1, :], name='jack_Sigma'),
         fits.ImageHDU(dsigma_t[1:localNJK+1, :], name='jack_DSigma_t'),
         fits.ImageHDU(dsigma_x[1:localNJK+1, :], name='jack_DSigma_x'),
         fits.ImageHDU(n_bin[1:localNJK+1, :], name='jack_N_raw'),
