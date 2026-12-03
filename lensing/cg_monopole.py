@@ -11,7 +11,7 @@ from multiprocessing import get_context
 from time import time, asctime
 from tqdm import tqdm
 
-from lensing.funcs import eq2p2, cov_matrix, get_jackknife_kmeans
+from lensing.funcs import eq2p2, cov_matrix, get_jackknife_kmeans, bin_centres
 from lensing.cg_config import CGConfig
 from lensing.io import read_lens_table
 
@@ -310,12 +310,7 @@ def stacking(zmin, zmax):
         dsigma_t = dsigma_t_num/n_bin
         dsigma_x = dsigma_x_num/n_bin
 
-    # bin centres (geometric mean for log binning)
-    edges = binspace(cfg.RIN, cfg.ROUT, cfg.NBINS+1)
-    if cfg.BINNING == 'log':
-        rbins = np.sqrt(edges[:-1]*edges[1:])
-    else:
-        rbins = 0.5*(edges[:-1]+edges[1:])
+    rbins = bin_centres(cfg.RIN, cfg.ROUT, cfg.NBINS, cfg.BINNING)
 
     # ==== Saving
     outputname = (f'results/lensing_cg_flagship_{cfg.sample}_'

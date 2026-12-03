@@ -8,12 +8,12 @@ import matplotlib.pyplot as plt
 from multiprocessing import Pool
 from time import time, asctime
 from tqdm import tqdm
-import toml
+import tomllib
 from itertools import product
 #from dataclasses import dataclass
 import h5py
 
-from lensing.funcs import eq2p2, cov_matrix, get_jackknife_kmeans
+from lensing.funcs import eq2p2, cov_matrix, get_jackknife_kmeans, bin_centres
 from lensing.config import Config
 #from io import *
 #from nzsource import calculate_median, sigma_crit, lensing_efficiency, read_nzsource
@@ -378,7 +378,7 @@ def stacking(zmin, zmax, lmin, lmax, pcen=0.5):
     })
 
     table = Table({
-        'R':binspace(cfg.RIN, cfg.ROUT, cfg.NBINS),
+        'R':bin_centres(cfg.RIN, cfg.ROUT, cfg.NBINS, cfg.BINNING),
         'DSigma_t':dsigma_t[0],
         'DSigma_x':dsigma_x[0],
         'Gamma_tcos':gamma_tcos[0],
@@ -417,14 +417,14 @@ def stacking(zmin, zmax, lmin, lmax, pcen=0.5):
 
     if cfg.PLOT:
         plot_profile(
-            r=binspace(cfg.RIN, cfg.ROUT, cfg.NBINS),
+            r=bin_centres(cfg.RIN, cfg.ROUT, cfg.NBINS, cfg.BINNING),
             dst=dsigma_t[0],
             e_dst=np.sqrt(np.diag(cov_matrix(dsigma_t[1:,:]))),
             dsx=dsigma_x[0],
             e_dsx=np.sqrt(np.diag(cov_matrix(dsigma_t[1:,:])))
         )
         plot_profile(
-            r=binspace(cfg.RIN, cfg.ROUT, cfg.NBINS),
+            r=bin_centres(cfg.RIN, cfg.ROUT, cfg.NBINS, cfg.BINNING),
             dst=gamma_tcos[0],
             e_dst=np.sqrt(np.diag(cov_matrix(gamma_tcos[1:,:]))),
             dsx=gamma_xsin[0],

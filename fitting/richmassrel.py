@@ -1,6 +1,6 @@
 import emcee
 import numpy as np
-import toml
+import tomllib
 import h5py
 import time
 from multiprocessing import Pool
@@ -155,7 +155,8 @@ def run_fit(
     return sampler
 
 def main():
-    config = toml.load('fitting/config.toml')
+    with open('fitting/config.toml', 'rb') as f:
+        config = tomllib.load(f)
     NCORES = config['RUN']['NCORES']
     NWALKERS = config['RUN']['NWALKERS']
     NIT = config['RUN']['NIT']

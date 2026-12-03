@@ -1,6 +1,6 @@
 from pathlib import Path
 import healpy as hp
-import toml
+import tomllib
 
 LENS_COLUMNS = ('ra', 'dec', 'z')
 SOURCE_COLUMNS = ('ra', 'dec', 'redshift', 'pix', 'kappa', 'gamma1', 'gamma2')
@@ -12,7 +12,8 @@ class CGConfig:
 
     def __init__(self, configfile:str='lensing/cg_config.toml'):
 
-        cfg = toml.load(configfile)
+        with open(configfile, 'rb') as f:
+            cfg = tomllib.load(f)
         run = cfg['run']
         profile = cfg['profile']
         lenses = cfg['lenses']

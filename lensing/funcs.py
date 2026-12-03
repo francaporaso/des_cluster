@@ -27,6 +27,19 @@ def cov_matrix(array):
     COV *= (K-1)/K
     return COV
 
+def bin_centres(rin, rout, nbins, binning):
+    '''
+    Centres of the radial bins between rin and rout: geometric mean of the edges
+    for 'log' binning, midpoint for 'lin'.
+    '''
+    if binning == 'log':
+        edges = np.geomspace(rin, rout, nbins+1)
+        return np.sqrt(edges[:-1]*edges[1:])
+    if binning == 'lin':
+        edges = np.linspace(rin, rout, nbins+1)
+        return 0.5*(edges[:-1]+edges[1:])
+    raise ValueError('binning must be "log" or "lin".')
+
 def normalize_cov(cov):
     norm_cov = np.zeros_like(cov)
     for i in range(len(cov)):

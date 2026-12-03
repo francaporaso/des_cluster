@@ -1,191 +1,203 @@
+import os
+
+os.environ["OMP_NUM_THREADS"] = "1"
+
 from argparse import ArgumentParser
-from multiprocessing import Pool
+from multiprocessing import get_context
+from pathlib import Path
+from time import time
 import emcee
-import toml
-import time
 import h5py
-from itertools import product
+import numpy as np
+import matplotlib.pyplot as plt
 
-from fitting.constants import *
-from fitting.inference import *
-from fitting.io import *
-from fitting.models import *
-from fitting.utilfuncs import *
-from fitting.plotting import *
-
-# ==== Fix globals
-
-models_dict = {
-    'NFW':NFW,
-}
-
-default_limits = {
-    'NFW':{
-        'M200':(1e10, 1e16),
-        # 'c200':(1.0, 10.0),
-        'pcc':(0.01,1.0),
-        # 's_off':(0.01,1.0)
-    },
-}
-
-default_guess = {
-    'NFW':{
-        'M200':1e14,
-        # 'c200':4.0,
-        'pcc':0.8,
-        # 's_off':0.4
-    },
-}
+from fitting.settings import Settings
+from fitting.inference import Likelihood
+from fitting.io import read_dataprofile_fits
+from fitting.models import models_dict
+from fitting.utilfuncs import (
+    check_group_exists,
+    get_fitted_params,
+    validate_pos,
+    make_pos,
+)
+from fitting.plotting import plot_chains, plot_corner, plot_profile
 
 
-# ====
-class Config:
-
-    def __init__(self, configfile:str='fitting/config.toml'):
-
-        config = toml.load(configfile)
-
-        self.NCORES = config['run']['ncores']
-        self.OVERWRITE = config['run']['overwriteh5']
-        self.PLOT = config['run']['plot']
-
-        self.NIT = config['mcmc']['nit']
-        self.NWALKERS = config['mcmc']['nwalkers']
-        self.covmode = config['mcmc']['covmode']
-        self.model = config['mcmc']['model']
-        self.secondhalo = config['mcmc']['secondhalo']
-        self.observable = config['mcmc']['observable']
-        self.FIXPARAM = config['mcmc']['fixparam']
-        self.CHAINSAMPLE = config['mcmc']['chainsample']
-
-        self.FOLDER = config['profiles']['folder']
-        self.DATANAME = config['profiles']['dataname']
-        self.SAMPLE = config['profiles']['sample']
-        self.ZEDGES = self._edges_to_bins(config['profiles']['zedges'], 'ZEDGES')
-        self.LBINS = self._edges_to_bins(config['profiles']['ledges'], 'LEDGES')
-        self.PCEN = config['profiles']['pcen']
-        self.MEMCUT = config['profiles']['memcut']
-        self.WANG = config['profiles']['angweight']
-        self.NBINS = config['profiles']['nbins']
-        self.BINNING = config['profiles']['binning']
-
-    def _edges_to_bins(self, edges, name):
-        if not isinstance(edges, list) or len(edges) < 2:
-            raise ValueError(f'[LENSES] {name} must be a list with at least 2 values.')
-        for lo, hi in zip(edges[:-1], edges[1:]):
-            if lo >= hi:
-                raise ValueError(f'[LENSES] {name} must be strictly increasing, got {lo} >= {hi}.')
-        return list(zip(edges[:-1], edges[1:]))
-
-# ===
 def run_emcee(
-        ncores, nit, nwalkers,
-        data_filename, save_filename,
-        model_name='NFW',
-        observable='delta_sigma',
-        secondhalo=False,
-        fix_params = ['c200'],
-        cov_mode='diag',
-        ):
+    cfg,
+    data_filename,
+    save_filename,
+    model_name,
+    observable,
+):
+    """
+    Fits the profile of `data_filename` with the model `model_name`, saving the chain in
+    `save_filename`. All the options are the ones of `cfg` (fitting.settings.Settings).
+    """
 
-    if observable == 'delta_sigma':
-        data = vread_dataprofile_fits(name=data_filename, profile='monopole')
-    elif observable == 'quad_gamma_t':
-        data = vread_dataprofile_fits(name=data_filename, profile='quadrupole')
+    group_name = f"emcee/{model_name}/{observable}/{cfg.cov_mode}"
+    assert check_group_exists(save_filename, group_name, cfg.overwrite)
 
-    param_limits = default_limits.get(model_name)
-    init_guess = default_guess.get(model_name)
-    # for p in fix_params:
-    #     init_guess[p] = None
+    data = read_dataprofile_fits(filename=data_filename)
+    model = models_dict[model_name](
+        cfg.colossus_cosmo, data.redshift, **cfg.model_options[model_name]
+    )
 
     L = Likelihood(
         data=data,
-        model=models_dict.get(model_name)(redshift=data.redshift, secondhalo=secondhalo),
-        param_limits=param_limits,
+        model=model,
+        param_limits=cfg.limits[model_name],
+        fixed_params=cfg.fixed[model_name],
         observable=observable,
-        cov_mode=cov_mode
+        cov_mode=cfg.cov_mode,
+        hartlap=cfg.hartlap,
+        rmin=cfg.rmin,
+        rmax=cfg.rmax,
     )
 
-    rng = np.random.default_rng(0)
-    init_pos = np.zeros((nwalkers, len(init_guess.keys())), dtype=object)
-    init_pos = np.array([
-       rng.uniform(ig*(1-0.2), ig*(1+0.2), nwalkers) for ig in init_guess.values()
-    ]).T #ordering of dict is asserted in python >3.7
+    init_guess = [cfg.guess[model_name][p] for p in L.param_name]
 
-    group_name = f'emcee/{model_name}/{'1h+2h' if secondhalo else '1h'}/{cov_mode}'
-    backend = emcee.backends.HDFBackend(save_filename, name=group_name)
-    with Pool(processes=ncores) as pool:
+    # the model must work at the guess: radii in range, finite...
+    t0 = time()
+    ll = L.log_likelihood(init_guess)
+    print(f" >> log-likelihood of the guess = {ll:.4g} ({1e3 * (time() - t0):.1f} ms)")
+    if not np.isfinite(ll):
+        raise ValueError(f"the model is not finite at the guess {dict(zip(L.param_name, init_guess))}")
+
+    init_pos = make_pos(
+        init_guess=init_guess,
+        NWALKERS=cfg.nwalkers,
+        seed=cfg.seed,
+        dist=cfg.pos_dist,
+        limits=[L.limits[p] for p in L.param_name],
+    )
+    init_pos = validate_pos(init_pos, L.param_name, L.limits, seed=cfg.seed)
+    assert init_pos.shape[1] == L.nparams, f"{init_pos.shape}!={L.nparams}"
+
+    moves_list = [
+        (emcee.moves.__dict__[m["name"]](), m["weight"]) for m in cfg.moves
+    ]
+
+    backend = emcee.backends.HDFBackend(str(save_filename), name=group_name)
+    # 'fork': the workers inherit the tables of the model. It is not the default of python >= 3.14
+    with get_context("fork").Pool(processes=cfg.ncores) as pool:
         sampler = emcee.EnsembleSampler(
-            nwalkers, L.nparams, L.log_probability, pool=pool, backend=backend
+            cfg.nwalkers,
+            L.nparams,
+            L.log_probability,
+            pool=pool,
+            backend=backend,
+            moves=moves_list,
         )
-        sampler.run_mcmc(init_pos, nit, progress=True, store=True)
+        print(" >> running burn in")
+        state = sampler.run_mcmc(init_pos, cfg.burn_in, progress=True, store=False)
+        sampler.reset()
+        print(" >> running emcee")
+        sampler.run_mcmc(state, cfg.nit, progress=True, store=True)
 
-    return sampler
+    return sampler, L
+
+
+def save_fit(cfg, L, sampler, save_filename, model_name, observable, data_filename):
+    discard = int(cfg.nit * cfg.discardp)
+    fitpar, errpar = get_fitted_params(
+        sampler.get_chain(discard=discard), L.param_name
+    )
+    theta_fit = [fitpar[k] for k in L.param_name]
+    chi2_red = L.chi2_red(theta_fit)
+    # parameters that are not free but are not constants: c200 of a relation, b of the bias
+    derived = L.model._params(list(L.params(theta_fit).values())) if hasattr(L.model, "_params") else {}
+    derived = {k: v for k, v in derived.items() if k not in L.param_name and k not in L.fixed}
+
+    print(" Fitted params:")
+    for key in L.param_name:
+        e = errpar[key]
+        print(f"    > {key} = {fitpar[key]:.4g} ± ({e[0]:.4g},{e[1]:.4g})")
+    for key, value in L.fixed.items():
+        print(f"    > {key} = {value:.4g} (fixed)")
+    for key, value in derived.items():
+        print(f"    > {key} = {value:.4g} (from the model, at the fitted mass)")
+    print(f"    > chi2_red = {chi2_red:.4g} (ndof = {L.ndof})")
+
+    with h5py.File(save_filename, "a") as f:
+        group_path = f"fitedparams/{model_name}/{observable}/{cfg.cov_mode}"
+
+        # the group of the chain was already checked in run_emcee
+        if group_path in f:
+            del f[group_path]
+        grp = f.create_group(group_path)
+
+        grp.attrs["chi2_red"] = chi2_red
+        grp.attrs["ndof"] = L.ndof
+        grp.attrs["hartlap"] = cfg.hartlap
+        grp.attrs["datafile"] = str(data_filename)
+        grp.attrs["nbins_fitted"] = len(L.R)
+        for key, value in cfg.model_options[model_name].items():
+            grp.attrs[f"option_{key}"] = value
+
+        for pname in L.param_name:
+            grp.attrs[f"{pname}_median"] = fitpar[pname]
+            grp.attrs[f"{pname}_err"] = np.array(errpar[pname])
+            # used limits to plot the correct posteriors
+            grp.attrs[f"{pname}_lim"] = np.array(L.limits[pname])
+
+        for pname, value in L.fixed.items():
+            grp.attrs[f"{pname}_fixed"] = value
+        for pname, value in derived.items():
+            grp.attrs[f"{pname}_derived"] = value
+
+    return theta_fit, discard
+
 
 def main():
-    global cfg
 
     parser = ArgumentParser()
-    parser.add_argument('--config', type=str, default='fitting/config.toml', action='store')
+    parser.add_argument("--config", type=str, default="fitting/config.toml", action="store")
     args = parser.parse_args()
 
-    cfg = Config(args.config)
+    cfg = Settings(args.config)
 
-    tot = len(cfg.ZBINS)*len(cfg.LBINS)
-    print(f'>> Fitting {len(cfg.ZBINS)} redshift bins x {len(cfg.LBINS)} lambda bins = {tot} profiles')
+    files = cfg.data_files()
+    Path(cfg.chain["folder"]).expanduser().mkdir(parents=True, exist_ok=True)
 
-    for i, ((zmin, zmax), (lmin, lmax)) in enumerate(product(cfg.ZBINS, cfg.LBINS), start=1):
-        print(f'>> \n[{i}/{tot}]', flush=True)
-        zstr = f'z{100*zmin:03.0f}-{100*zmax:03.0f}'
-        lstr = f'lambda{lmin:02.0f}-{lmax:02.0f}'
+    total = len(files) * len(cfg.models) * len(cfg.observables)
+    print(
+        f" >> Fitting {len(files)} profile(s) x {len(cfg.models)} model(s) "
+        f"x {len(cfg.observables)} observable(s) = {total}"
+    )
 
-        data_filename = self.FOLDER + f'{cfg.DATANAME}_{cfg.SAMPLE}_{zstr}_{lstr}_bin{cfg.NBINS}{cfg.BINNING}.fits'
-        chain_filename = self.FOLDER + f'fitting_{cfg.CHAINSAMPLE}_{zstr}_{lstr}.hdf5'
+    i = 0
+    for data_filename in files:
+        chain_filename = cfg.chain_path(data_filename)
+        for model_name in cfg.models:
+            for obs in cfg.observables:
+                i += 1
+                print(f"\n [{i}/{total}]")
+                print(" " + "-" * 25)
+                print(f" Profile: {data_filename.name}")
+                print(f" Model: {model_name} {cfg.model_options[model_name]}")
+                print(f" Observable: {obs}")
+                print(" " + "-" * 25)
 
-        sampler = run_emcee(
-            ncores=cfg.NCORES,
-            nit=cfg.NIT,
-            nwalkers=cfg.NWALKERS,
-            data_filename=data_filename,
-            save_filename=chain_filename,
-            model_name=cfg.model,
-            observable=cfg.observable,
-            fix_params=cfg.FIXPARAM,
-            cov_mode=cfg.covmode,
-        )
+                sampler, L = run_emcee(
+                    cfg, data_filename, chain_filename, model_name, obs
+                )
+                theta_fit, discard = save_fit(
+                    cfg, L, sampler, chain_filename, model_name, obs, data_filename
+                )
 
-        param_names = list(default_limits.get(cfg.model).keys())
-        # not possible to fix params for now
-        fitpar, errpar = get_fitted_params(
-            sampler.get_chain(discard=int(cfg.NIT*0.15)), 
-            param_names
-        )
+                if cfg.do_plot:
+                    plot_chains(sampler.get_chain(), labels=L.param_name)
+                    plot_corner(sampler, L.param_name, discard=discard)
+                    plot_profile(L, theta_fit, color="k")
+                    plt.show()
 
-        with h5py.File(chain_filename, 'a') as f:
-            group_path = f'fitedparams/{cfg.model}/{cfg.covmode}'
 
-            # Overwrite if exists
-            if group_path in f:
-                del f[group_path]
+if __name__ == "__main__":
 
-            grp = f.create_group(group_path)
-
-            for pname in param_names:
-                pgrp = grp.create_group(pname)
-                pgrp.create_dataset('median', data=fitpar[pname])
-                pgrp.create_dataset('errs', data=np.array(errpar[pname]))
-
-        if PLOT:
-            plot_chains(sampler.get_chain())
-            plt.show()
-
-            plot_corner(sampler, discard=int(cfg.NIT*0.15));
-            plt.show()
-
-if __name__ == '__main__':
-
-    print('  Start  '.center(15, '-'))
-    t1 = time.time()
+    print(" Start ".center(15, "#"))
+    tini = time()
     main()
-    print('  End   '.center(15, '-'))
-    print(f'>> Took {(t1-time.time())/60.0:2.0f} s')
+    print(" End :) ".center(15, "#"))
+    print(f" >> Took {(time() - tini) / 60.0:.2f} min <<\n")

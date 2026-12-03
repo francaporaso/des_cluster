@@ -1,136 +1,116 @@
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 from corner import corner
-from emcee.backends import HDFBackend
 
-from fitting.models import default_limits, models_dict
-from fitting.io import read_dataprofile_fits
-from fitting.utilfuncs import load_fitted_params
+# line style of each term of the NFW profile
+COMPONENT_STYLES = {
+    "1h": dict(ls="--", label="1h"),
+    "miss": dict(ls="-.", label="miscentred"),
+    "2h": dict(ls=":", label="2h"),
+}
 
-def plot_chains(chain):
 
-    nit, _, nparams = chain.shape
-    fig, axes = plt.subplots(nparams,1, sharex=True)
-    if nparams!=1:
-        for i in range(nparams):
-            axes[i].plot(chain[:,:,i], 'k', alpha=0.3)
-            axes[i].set_xlim(0.0, nit)
-            axes[i].set_ylabel(f'$a_{i}$')
-            axes[i].yaxis.set_label_coords(-0.1, 0.5)
+def plot_profile(L, theta, color="k", residues=False, components=True, npoints=60):
+    """
+    Data with errors and the model of the fit `theta` of the likelihood `L`. With
+    `components`, if the model has them (NFW), the 1-halo, miscentred and 2-halo
+    terms are drawn, weighted as in the total.
+    """
+    err = np.sqrt(np.diag(L.cov))
+    R = np.geomspace(L.R.min(), L.R.max(), npoints)
 
-        axes[-1].set_xlabel('Step Number')
+    if residues:
+        fig, (ax1, ax2) = plt.subplots(
+            2, 1, sharex=True, height_ratios=(2, 1), figsize=(5, 6)
+        )
+        fig.subplots_adjust(hspace=0)
+        ax2.errorbar(
+            L.R, (L.ydata - L.predict(theta)) / err, 1.0, fmt=f".{color}", capsize=2
+        )
+        ax2.axhline(0, ls=":", lw=0.8, alpha=0.5)
+        ax2.set_ylabel(r"(data - model)/$\sigma$")
+        ax2.set_xlabel("R [Mpc/h]")
     else:
-        axes.plot(chain[:,:,0], 'k', alpha=0.3)
-        axes.set_xlim(0.0, nit)
-        axes.set_ylabel('$a_0$')
-        axes.yaxis.set_label_coords(-0.1, 0.5)
+        fig, ax1 = plt.subplots(1, 1)
+        ax1.set_xlabel("R [Mpc/h]")
 
-    plt.show()
+    ax1.errorbar(L.R, L.ydata, err, fmt=".k", capsize=2)
+    ax1.plot(R, L.predict(theta, R=R), color, label="total")
+
+    if components and hasattr(L.model, "components"):
+        p = L.params(theta)
+        comp = L.model.components(R, *p.values())
+        weight = {"1h": p["pcc"], "miss": 1.0 - p["pcc"], "2h": 1.0}
+        for key, values in comp.items():
+            ax1.plot(R, weight[key] * values, color=color, alpha=0.6, **COMPONENT_STYLES[key])
+        ax1.legend()
+
+    ax1.set_ylabel(r"$\Delta\Sigma_t$ [h M$_\odot$/pc$^2$]")
+    ax1.set_xscale("log")
+    ax1.set_yscale("log")
     return fig
 
-def plot_corner(sampler, discard=100, fig=None, color=None, **corner_kwargs):
+
+def plot_chains(chain, labels):
+
+    nit, _, nparams = chain.shape
+
+    fig, axes = plt.subplots(nparams, 1, sharex=True, squeeze=False)
+    axes = axes[:, 0]
+    for i in range(nparams):
+        axes[i].plot(chain[:, :, i], "k", alpha=0.3)
+        axes[i].set_xlim(0.0, nit)
+        axes[i].set_ylabel(labels[i])
+        axes[i].yaxis.set_label_coords(-0.1, 0.5)
+
+    axes[-1].set_xlabel("Step Number")
+    return fig
+
+
+def plot_corner(sampler, labels, discard=100, fig=None, color=None, **kwargs):
 
     flat_samples = sampler.get_chain(discard=discard, flat=True)
-    if fig==None:
-        fig = corner(flat_samples, color=color, **corner_kwargs);
+    if fig is None:
+        fig = corner(flat_samples, color=color, labels=labels, **kwargs)
         return fig
     else:
-        corner(flat_samples, fig=fig, color=color, **corner_kwargs);
+        corner(flat_samples, fig=fig, color=color, **kwargs)
+
 
 def plot_pos(pos):
 
     nwalkers, nparams = pos.shape
 
-    fig, axes = plt.subplots(1, nparams, figsize=(2*nparams, 2))
+    fig, axes = plt.subplots(1, nparams, figsize=(2 * nparams, 2), squeeze=False)
     for i in range(nparams):
-        axes[i].hist(pos.T[i], bins=nwalkers//10)
-        axes[i].set_xlabel(f'$a_{i}$')
+        axes[0, i].hist(pos.T[i], bins=max(nwalkers // 10, 1))
+        axes[0, i].set_xlabel(f"$a_{i}$")
 
     return fig
 
-def plot_getdist(labels, names, discard, model, samplers, samplename):
-    from getdist import plots as gdplots, MCSamples
-    log_prob = {}
-    chain = {}
-    log_prob_list = {}
-    chain_list = {}
 
-    samples = {}
+def set_mcsamples(
+    sampler, names, labels, limits, discard=100, thin=1, label=None, **kwargs
+):
+    """getdist MCSamples of the chain of an emcee sampler. `limits` is L.limits"""
+    from getdist import MCSamples
 
-    for i,spl in enumerate(samplers):
-        log_prob[i] = spl.get_log_prob(discard=discard)
-        chain[i] = spl.get_chain(discard=discard)
-        log_prob_list[i] = [log_prob[i][:,j] for j in range(log_prob[i].shape[1])]
-        chain_list[i] = [chain[i][:,j] for j in range(chain[i].shape[1])]
+    chain = sampler.get_chain(discard=discard, thin=thin, flat=True)
+    log_prob = sampler.get_log_prob(discard=discard, thin=thin, flat=True)
+    return MCSamples(
+        samples=chain,
+        loglikes=-log_prob,
+        names=names,
+        labels=labels,
+        ranges={k: limits[k] for k in names},
+        label=label,
+        **kwargs,
+    )
 
-        samples[i] = MCSamples(
-            samples=chain_list[i],
-            loglikes=[-lp for lp in log_prob_list[i]],
-            ranges=default_limits.get(model),
-            labels=labels,
-            names=names,
-            label=samplename[i],
-        )
+
+def plot_getdist(mcsamples, fig=None, **kwargs):
+    from getdist import plots as gdplots
 
     g = gdplots.get_subplot_plotter()
-    g.triangle_plot(list(samples.values()), filled=True);
-
-
-def plot_profile(datafile, chainfile, ax=None, plot='mono', model_name='NFW', cov_mode='full', components=True):
-
-    data = read_dataprofile_fits(datafile)
-
-    if ax is None:
-        fig, ax = plt.subplots(1,1)
-    if plot == 'mono':
-        ax.errorbar(
-            data.R,
-            data.DSigma_t,
-            np.sqrt(np.diag(data.covDSt)),
-            fmt='.k',
-            capsize=2,
-        )
-    if plot == 'quad':
-        ax.errorbar(
-            data.R,
-            data.Gamma_tcos,
-            np.sqrt(np.diag(data.covGtc)),
-            fmt='.k',
-            capsize=2,
-        )
-    try:
-        mcmc = HDFBackend(chainfile, name=f'emcee/{model_name}/{cov_mode}', read_only=True)
-        fit, err = load_fitted_params(chainfile, model_name=model_name, cov_mode=cov_mode)
-        model = models_dict[model_name](redshift=data.redshift)
-        r = np.geomspace(data.R.min(), data.R.max(), 100)
-
-        if ax is None:
-            fig, ax = plt.subplots(1,1)
-
-        ax.plot(
-            r,
-            model.delta_sigma(r, **fit),
-            c='r'
-        )
-
-        if components and model_name=='NFW':
-            ax.plot(
-                r,
-                fit['pcc']*model.dsigma_1h(
-                    r, fit['M200'], model.c_200(fit['M200'])
-                ),
-                c='r',
-                ls='--'
-            )
-            ax.plot(
-                r,
-                (1-fit['pcc'])*model.dsigma_miss(
-                    r, fit['M200'], model.c_200(fit['M200'])
-                ),
-                c='r',
-                ls='--'
-            )
-        return ax
-
-    finally:
-        return ax
+    g.triangle_plot(mcsamples, filled=True, **kwargs)
+    return g

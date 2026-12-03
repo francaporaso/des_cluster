@@ -1,532 +1,416 @@
+import warnings
 import numpy as np
-from scipy.integrate import simpson, quad, cumulative_trapezoid
-from scipy.special import erf
-import astropy.units as u
-from colossus.halo import concentration
-from colossus.lss import bias
-from colossus.halo import profile_nfw
-from colossus.halo import profile_outer
+from scipy.integrate import cumulative_simpson
+from scipy.interpolate import CubicSpline
+from scipy.special import ive
+from colossus.cosmology import cosmology as colossus_cosmology
+from colossus.halo import concentration, profile_nfw, profile_outer
+from colossus.lss import bias as colossus_bias
 
-from fitting.constants import pc, Msun, cosmo, SQPI
+from fitting.constants import SIGMA_UNIT, rho_crit, rho_matter
+
+concentration_models = concentration.models
 
 # ====================
 # Auxiliary functions
 # ====================
 
-def logistic(x, x0=1, k=10):
-    return (1.0 + np.exp(-2.0 * k * (x - x0)))**(-1)
+# Mass range of the tabulated c(M) and b(M). The limits of lgM200 must be inside.
+LGM_TABLE = (9.0, 16.5)
+# Radial range [Mpc/h] of the tabulated linear 2-halo term (colossus can't integrate it
+# for R > max_r_integrate/10 = 10 Mpc/h)
+R_LIN = (0.01, 9.0)
 
-def gamma_pdf(Rs, sigma):
-    return (Rs / sigma**2) * np.exp(-1.0 * (Rs / sigma))
 
-def rayleigh_pdf(Rs, sigma):
-    return (Rs / sigma**2) * np.exp(-0.5 * (Rs / sigma)**2)
+# Offsets between the assumed and the true centre. For each pdf, `kernel(r, R, s)` is the
+# density of r, the distance from the true centre to a point at distance R from the
+# assumed one, so that Sigma_miss(R) = int dr kernel(r; R) Sigma_1h(r). `span` is the
+# multiple of `s_off` around R where r is integrated.
 
-# ====================
-# Base models: sigma, delta_sigma with integration
-# ====================
 
-class BaseModelFast:
+def rayleigh_kernel(r, R, s):
+    """Rayleigh offsets (2D gaussian centre): r follows a Rice distribution of
+    parameters (R, s). ive(0, x) = I0(x) exp(-x), for stability; it fails above x ~ 1e9,
+    where the asymptotic series is exact to double precision."""
+    x = r * R / s**2
+    i0e = np.where(
+        x < 1e6,
+        ive(0, np.minimum(x, 1e6)),
+        (1.0 + 1.0 / (8.0 * x) + 9.0 / (128.0 * x**2)) / np.sqrt(2.0 * np.pi * x),
+    )
+    return (r / s**2) * np.exp(-0.5 * ((r - R) / s) ** 2) * i0e
 
-    def density_contrast(self):
-        ''' density contrast delta(r) = rho(x)/rho_mean - 1 '''
-        raise NotImplementedError('Must be defined in child class')
 
-    def sigma(self, R, *params):
+def gamma_kernel(r, R, s, nangle=48):
+    """Offsets with pdf P(R_s) = R_s/s^2 exp(-R_s/s) (Johnston+07): the 2D density
+    exp(-rho/s)/(2 pi s^2) is averaged over the angle between R and the offset."""
+    phi = (np.arange(nangle) + 0.5) * np.pi / nangle
+    rho = np.sqrt(R[..., None] ** 2 + r[..., None] ** 2 - 2.0 * R[..., None] * r[..., None] * np.cos(phi))
+    return (r / s**2) * np.exp(-rho / s).mean(axis=-1)
 
-        p = params
-        u_grid = np.linspace(0.0, 100.0, 500)
-        radius_grid = np.hypot(u_grid[None, :], R[:, None])
-        integrand_grid = self.density_contrast(radius_grid, *p)
-        result = 2.0 * simpson(integrand_grid, u_grid, axis=1)
 
-        return result
+MISS_PDFS = {
+    "rayleigh": (rayleigh_kernel, 6.0),
+    "gamma": (gamma_kernel, 15.0),
+}
 
-    def delta_sigma(self, R, *params):
-        ''' integration from density contrast as eq B.16 of Cromer+2022 '''
-        num_theta=200
-        num_x=1000
 
-        x_grid = np.linspace(1e-5, R.max(), num_x)
-        #x_grid = np.geomspace(1e-5, R.max(), num_x)
-        integrand_x = x_grid**2 * self.density_contrast(x_grid, *params)
-        cumulative = cumulative_trapezoid(integrand_x, x_grid, initial=0.0)
-        I1_interp = np.interp(R, x_grid, cumulative)
+def _nfw_FG(x):
+    """
+    F(x) and G(x) = (1 - F)/(x^2 - 1) of the projected NFW profile, with
+    F = arccosh(1/x)/sqrt(1-x^2) for x<1, arccos(1/x)/sqrt(x^2-1) for x>1 and 1 at x=1.
+    """
+    x = np.asarray(x, dtype=float)
+    lo = x < 1.0
+    xl = np.where(lo, x, 0.5)
+    xh = np.where(lo, 2.0, x)
+    near = np.abs(x - 1.0) < 1e-5
 
-        theta = np.linspace(0.0, np.pi/2.0 - 1e-6, num_theta)
-        denom = 4.0 * np.sin(theta) + 3.0 - np.cos(2.0 * theta)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        F = np.where(
+            lo,
+            np.arccosh(1.0 / xl) / np.sqrt(1.0 - xl**2),
+            np.arccos(1.0 / xh) / np.sqrt(xh**2 - 1.0),
+        )
+        F = np.where(near, 1.0, F)
+        G = np.where(near, 1.0 / 3.0, (1.0 - F) / (x**2 - 1.0))
+    return F, G
 
-        r_mesh = R[:, None] / np.cos(theta[None, :])
-
-        integrand_theta = self.density_contrast(r_mesh, *params) / denom[None, :]
-        I2 = simpson(integrand_theta, theta, axis=1)
-
-        return (4.0 / R**2) * I1_interp - 4.0 * R * I2
-
-class BaseModelQuad:
-
-    def delta_sigma(self, R, *params):
-
-        x_grid = np.linspace(0.0, R.max(), 1000)
-        integrand = x_grid**2 * self.density_contrast(x_grid, *params)
-        cumulative = cumulative_trapezoid(integrand, x_grid, initial=0.0)
-
-        I1_interp = np.interp(R, x_grid, cumulative)
-
-        result = np.zeros_like(R)
-
-        for i, Ri in enumerate(R):
-            def integrand2(theta):
-                return self.density_contrast(Ri/np.cos(theta), *params) / (4.0*np.sin(theta) + 3 - np.cos(2.0*theta))
-
-            I2,_ = quad(integrand2, 0.0, np.pi/2.0 - 1e-6)
-            result[i] = (4.0/Ri**2)*I1_interp[i] - 4.0*Ri*I2
-
-        return result
 
 # =============================
 #  DENSITY MODELS FOR CLUSTERS
 # =============================
 
+
 class NFW:
-    def __init__(self, redshift, miss_pdf = rayleigh_pdf, secondhalo=False):
-        self.redshift : float = redshift
-        self.rho_c : float = cosmo.critical_density(redshift).to('M_sun/Mpc^3').value
+    """
+    Projected density contrast of a halo with NFW density profile.
+
+    delta_sigma = pcc * ds_1h + (1 - pcc) * ds_miss + ds_2h
+
+        ds_1h:   well centred halo. Analytic.
+        ds_miss: miscentred halo, with the offsets R_s following `miss_pdf` of scale
+                 `s_off` (Mpc/h). Computed in a single pass on a radial grid.
+        ds_2h:   b * ds_lin(R), the linear bias times the contrast of the matter
+                 correlation function. ds_lin doesn't depend on the halo, so it is
+                 computed once (colossus) and the rest is a multiplication. The bias is
+                 the Tinker+10 one of the mass, or the free parameter `b`.
+
+    Radii in physical Mpc/h, masses in Msun/h, densities in h*Msun/pc^2, as in the
+    lensing profiles.
+
+    Parameters of `delta_sigma` (the order of `params['delta_sigma']`):
+        lgM200 (log10 M200 [Msun/h]), c200 (only if `concentration` is 'free'), pcc,
+        s_off [Mpc/h], b (only if `secondhalo` and `bias` is 'free').
+
+    Args:
+        cosmo: colossus cosmology (see `constants.set_colossus_cosmo`).
+        redshift (float): mean redshift of the stack.
+        mdef (str): '200c' or '200m'.
+        concentration (str): 'free' or a colossus c(M, z) model: 'diemer19', 'duffy08'...
+        miss_pdf (str): 'rayleigh' or 'gamma' (key of MISS_PDFS).
+        secondhalo (bool): add the 2-halo term.
+        bias (str): 'tinker10' (any colossus bias model) or 'free'.
+    """
+
+    # grids of the miscentering integrals
+    N_GRID = 64  # radii where Sigma_miss is computed, apart from the ones asked for
+    N_NODES = 32  # Gauss-Legendre nodes of each of the two panels of the integral over r
+    R_GRID_MIN = 1e-3  # Mpc/h
+
+    def __init__(
+        self,
+        cosmo,
+        redshift,
+        mdef="200c",
+        concentration="diemer19",
+        miss_pdf="rayleigh",
+        secondhalo=True,
+        bias="tinker10",
+    ):
+        if mdef not in ("200c", "200m"):
+            raise ValueError(f"mdef must be '200c' or '200m', got {mdef!r}")
+        if miss_pdf not in MISS_PDFS:
+            raise ValueError(f"miss_pdf must be in {list(MISS_PDFS)}, got {miss_pdf!r}")
+        if concentration != "free" and concentration not in concentration_models:
+            raise ValueError(
+                f"concentration must be 'free' or one of {sorted(concentration_models)}, "
+                f"got {concentration!r}"
+            )
+        if bias != "free" and bias not in colossus_bias.models:
+            raise ValueError(
+                f"bias must be 'free' or one of {sorted(colossus_bias.models)}, got {bias!r}"
+            )
+
+        self.cosmo = cosmo
+        self.redshift = float(redshift)
+        self.mdef = mdef
+        self.concentration = concentration
         self.miss_pdf = miss_pdf
         self.secondhalo = secondhalo
+        self.bias = bias
 
-    def R_200(self, M200:float) -> float | list[float]:
-        ''' R_200 in Mpc/h '''
-        return (M200 * (3.0 / (4.0 * np.pi)) * 1.0 / (200.0 * self.rho_c))**(1/3)
+        # `rho_ref` of the overdensity: critical (c) or mean matter (m)
+        colossus_cosmology.setCurrent(cosmo)
+        if mdef.endswith("c"):
+            self.rho_ref = rho_crit(cosmo, self.redshift)
+        else:
+            self.rho_ref = rho_matter(cosmo, self.redshift)
+        self.overdensity = float(mdef[:-1])
 
-    def c_200(self, M200:float) -> float:
-        ''' c_200 [adim]'''
-        return concentration.concentration(M=M200, mdef='200c', z=self.redshift, model='diemer19')
+        names = ["lgM200"]
+        if concentration == "free":
+            names.append("c200")
+        names += ["pcc", "s_off"]
+        if secondhalo and bias == "free":
+            names.append("b")
+        self.params = {"delta_sigma": names}
 
-    def sigma_1h(self, R, M200, c200):
-        eps = 1e-6
+        self._lgM = np.linspace(*LGM_TABLE, 120)
+        self._c_table = None
+        self._b_table = None
+        self._lin = None
+        nodes, weights = np.polynomial.legendre.leggauss(self.N_NODES)
+        self._nodes, self._weights = 0.5 * (nodes + 1.0), 0.5 * weights
 
-        # if c200 is None:
-            # c200 = self.c_200(M200)
+    # ---------------------------
+    # tables: everything that doesn't depend on the parameters is done once
+    # ---------------------------
 
-        deltac = (200.0/3.0) * ((c200**3) / (np.log(1.0 + c200) - (c200 / (1 + c200))))
+    def prepare(self):
+        """Builds the tables of c(M), b(M) and the linear 2-halo term. Called by the
+        likelihood, so they exist before the workers of the pool are forked."""
+        colossus_cosmology.setCurrent(self.cosmo)
+        M = 10.0**self._lgM
 
-        r200 = self.R_200(M200)
-        x = (R * c200) / r200
-
-        m1 = x < 1 - eps
-        m2 = x > 1 + eps
-        m3 = np.abs(x - 1) <= eps
-
-        jota  = np.zeros_like(R)
-
-        atanh = np.arctanh(np.sqrt((1.0 - x[m1]) / (1.0 + x[m1])))
-        jota[m1] = (1.0 / (x[m1]**2 -1.0)) * (1.0 - (2.0 / np.sqrt(1.0 - x[m1]**2)) * atanh)
-
-        atan = np.arctan(np.sqrt((x[m2] - 1.0) / (1.0 + x[m2])))
-        jota[m2] = (1.0 / (x[m2]**2 - 1.0)) * (1.0 - (2.0 / np.sqrt(x[m2]**2 - 1.0)) * atan)
-
-        jota[m3] = 1/3
-
-        rs_m = r200/c200 # Mpc/h
-        kapak = (2.0 * rs_m * deltac * self.rho_c) * (1e-12) #Msun/pc^2
-        # Units M_sun/pc2
-        return kapak * jota
-
-    def dsigma_1h(self, R:np.ndarray[float], M200:float, c200) -> np.ndarray[float]:
-        '''
-        Projected density contrast of NFW density model.
-        M200 in solar masses
-        R in h^-1 Mpc
-        '''
-
-        # if c200 is None:
-            # c200 = self.c_200(M200)
-
-        deltac = (200.0/3.0) * (c200**3)/ (np.log(1.0 + c200) - c200 / (1.0 + c200))
-
-        r200 = self.R_200(M200)
-        x = (R * c200) / r200
-
-        jota = np.zeros_like(x)
-
-        m1 = x<1.0
-        m2 = x>1.0
-        m3 = ~(m1|m2) #not (m1 or m2) => not(x<1 or x>1) => not(x!=1) => x==1.0
-
-        if np.any(m1):
-            xm = x[m1]
-            xm_sq = xm*xm
-
-            sqrt_term = np.sqrt(1.0 - xm_sq)
-            atanh = np.arctanh(np.sqrt((1.0 - xm) / (1.0 + xm)))
-
-            jota[m1] = (
-                (4.0 * atanh) / (xm_sq * sqrt_term)
-                + (2.0 * np.log(xm / 2.0)) / xm_sq
-                - 1.0 / (xm_sq - 1.0)
-                + (2.0 * atanh) / ((xm_sq - 1.0) * sqrt_term)
-            )
-
-        if np.any(m2):
-            xm = x[m2]
-            xm_sq = xm*xm
-
-            sqrt_term = np.sqrt(xm_sq - 1.0)
-            atan = np.arctan(np.sqrt((xm - 1.0) / (1.0 + xm)))
-
-            jota[m2] = (
-                (4.0 * atan) / (xm_sq * sqrt_term)
-                + (2.0 * np.log(xm / 2.0)) / xm_sq
-                - 1.0 / (xm_sq - 1.0)
-                + (2.0 * atan) / ((xm_sq - 1.0) ** 1.5)
-            )
-
-        if np.any(m3):
-            jota[m3] = 2.0 * np.log(0.5) + 5.0 / 3.0
-
-        rs_m = r200/c200
-        kapak = (2.0 * rs_m * deltac * self.rho_c) * (1e-12) # Msun/pc^2
-
-        return kapak * jota
-
-    def sigma_miss(self, R, M200, c200):
-
-        R = np.atleast_1d(R) # for compatibility with eli funcs
-
-        Ntheta = 100
-        NRs = 100
-
-        # if c200 is None:
-        # c200 = self.c_200(M200)
-
-        # if s_off is None:
-        s_off = 0.4
-            #s_off = tau * self.R_200(M200)
-
-        # --- integration grids ---
-        theta = np.linspace(0, 2*np.pi, Ntheta)
-        Rs = np.linspace(0, 5.0 * s_off, NRs)
-
-        Rg = R[:, None, None]
-        Rsg = Rs[None, :, None]
-        thetag = theta[None, None, :]
-        Rtrue = np.sqrt(Rg**2 + Rsg**2 + 2.0 * Rg * Rsg * np.cos(thetag))
-
-        Sigma_vals = self.sigma_1h(Rtrue, M200=M200, c200=c200)
-
-        #angular average
-        Sigma_theta = simpson(Sigma_vals, theta, axis=2) / (2.0 * np.pi)
-
-        #miscentering pdf
-        P = self.miss_pdf(Rs, s_off)
-
-        Sigma_miss = simpson(Sigma_theta * P[None, :], Rs, axis=1)
-
-        return Sigma_miss
-
-
-    def dsigma_miss(self, R, M200, c200):
-
-        num_x = 200
-        x_grid = np.linspace(1e-5, R.max(), num_x)
-
-        integrand = x_grid * self.sigma_miss(x_grid, M200=M200, c200=c200)
-        cumulative = cumulative_trapezoid(integrand, x_grid, initial=0.0)
-        interp = np.interp(R, x_grid, cumulative)
-
-        Sigma_miss = self.sigma_miss(R, M200, c200=c200)
-
-        Sigma_bar = (2.0/R**2) * interp
-        return Sigma_bar - Sigma_miss
-
-    def dsigma_2h(self, R, M200, c200):
-        '''
-        NFW contrast density from colossus
-        units Msun/pc2
-        '''
-
-        # if c200 is None:
-            # c200 = self.c_200(M200)
-
-        b = bias.haloBias(M200, model='tinker10', z=self.redshift, mdef='200c')
-        outer_term = profile_outer.OuterTermCorrelationFunction(z=self.redshift, bias=b)
-        pNFW = profile_nfw.NFWProfile(M=M200, mdef='200c', z=self.redshift, c=c200, outer_terms=[outer_term])
-
-        # Outer term integrated up to 50Mpc (Luo et al. 2017, Niemic et al 2017)
-        ds_out = pNFW.deltaSigmaOuter(R*1.e3, interpolate=False, interpolate_surface_density=False, accuracy=0.01, max_r_integrate=100e3)
-        return ds_out/(1.e3**2)
-
-    def delta_sigma(self, R, M200, pcc):
-
-        c200 = self.c_200(M200)
-
-        ds_cen = self.dsigma_1h(R, M200=M200, c200=c200)
-        ds_miss = self.dsigma_miss(R, M200=M200, c200=c200)
+        if self.concentration != "free" and self._c_table is None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                c = concentration.concentration(
+                    M, self.mdef, z=self.redshift, model=self.concentration
+                )
+            self._c_table = self._check_table(c, f"c(M) of {self.concentration}")
 
         if self.secondhalo:
-            ds_2h = self.dsigma_2h(R, M200, c200)
-            return pcc * ds_cen + (1.0 - pcc) * ds_miss + ds_2h
-        return pcc * ds_cen + (1.0 - pcc) * ds_miss
+            if self.bias != "free" and self._b_table is None:
+                b = colossus_bias.haloBias(
+                    M, model=self.bias, z=self.redshift, mdef=self.mdef
+                )
+                self._b_table = self._check_table(b, f"b(M) of {self.bias}")
+            if self._lin is None:
+                self._build_lin()
+
+    def _check_table(self, table, what):
+        table = np.asarray(table, dtype=float)
+        if not np.all(np.isfinite(table)) or np.any(table <= 0.0):
+            raise ValueError(f"{what} is not finite and positive in lgM = {LGM_TABLE}")
+        return table
+
+    def _build_lin(self):
+        """ds_lin(R): contrast of the 2-halo term for bias = 1. Doesn't depend on the mass
+        nor the concentration: the outer term of colossus is rho_m * b * xi_mm."""
+        R = np.geomspace(*R_LIN, 40)
+        outer = profile_outer.OuterTermCorrelationFunction(z=self.redshift, bias=1.0)
+        halo = profile_nfw.NFWProfile(
+            M=1e13, mdef=self.mdef, z=self.redshift, c=5.0, outer_terms=[outer]
+        )
+        # Outer term integrated up to 100 Mpc/h (Luo et al. 2017, Niemic et al 2017)
+        ds = halo.deltaSigmaOuter(
+            R * 1e3,
+            interpolate=False,
+            interpolate_surface_density=False,
+            accuracy=0.01,
+            max_r_integrate=100e3,
+        )
+        ds = ds / 1e6  # Msun h/kpc^2 -> h Msun/pc^2
+        if not np.all(ds > 0.0):
+            raise ValueError("the linear 2-halo term is not positive")
+        self._lin = CubicSpline(np.log(R), np.log(ds))
+
+    def dsigma_lin(self, R):
+        """2-halo contrast for bias = 1, h*Msun/pc^2"""
+        if self._lin is None:
+            self.prepare()
+        R = np.asarray(R, dtype=float)
+        if R.min() < R_LIN[0] or R.max() > R_LIN[1]:
+            raise ValueError(
+                f"R in [{R.min():.4g}, {R.max():.4g}] Mpc/h is outside the range "
+                f"{R_LIN} of the 2-halo term"
+            )
+        return np.exp(self._lin(np.log(R)))
+
+    def c_200(self, lgM200):
+        """concentration of the relation, interpolated on the table"""
+        if self._c_table is None:
+            self.prepare()
+        return np.interp(lgM200, self._lgM, self._c_table)
+
+    def bias_200(self, lgM200):
+        """Tinker+10 (or `bias` model) halo bias, interpolated on the table"""
+        if self._b_table is None:
+            self.prepare()
+        return np.interp(lgM200, self._lgM, self._b_table)
+
+    # ---------------------------
+    # 1 halo
+    # ---------------------------
+
+    def R_200(self, lgM200):
+        """R200 in Mpc/h"""
+        M200 = 10.0**lgM200
+        return (3.0 * M200 / (4.0 * np.pi * self.overdensity * self.rho_ref)) ** (1 / 3)
+
+    def _scales(self, lgM200, c200):
+        """scale radius [Mpc/h] and density rho_s [(Msun/h)/(Mpc/h)^3]"""
+        deltac = (self.overdensity / 3.0) * c200**3 / (np.log1p(c200) - c200 / (1.0 + c200))
+        return self.R_200(lgM200) / c200, deltac * self.rho_ref
+
+    def _sigma_1h(self, R, rs, rhos):
+        """projected density of the NFW, h*Msun/pc^2"""
+        _, G = _nfw_FG(R / rs)
+        return 2.0 * rs * rhos * G * SIGMA_UNIT
+
+    def dsigma_1h(self, R, lgM200, c200):
+        """projected density contrast of the well centred NFW, h*Msun/pc^2"""
+        R = np.atleast_1d(np.asarray(R, dtype=float))
+        rs, rhos = self._scales(lgM200, c200)
+        x = R / rs
+        F, G = _nfw_FG(x)
+        return 2.0 * rs * rhos * SIGMA_UNIT * (2.0 * (F + np.log(x / 2.0)) / x**2 - G)
+
+    # ---------------------------
+    # miscentering
+    # ---------------------------
+
+    def _sigma_miss(self, R, rs, rhos, s_off):
+        """
+        Projected density of the NFW with the centre offset, averaged over the offsets:
+
+            Sigma_miss(R) = int dr K(r; R) Sigma_1h(r)
+
+        K is the density of the distance r to the true centre of a point at R from the
+        assumed one (see MISS_PDFS), normalised on the quadrature nodes. The integral is
+        done in r, where the integrand is smooth, not over the offsets, where it has a
+        logarithmic singularity: two Gauss-Legendre panels, [R - span, R] and
+        [R, R + span]. If the first one reaches the centre r = R u^2 softens r ln(r).
+        """
+        kernel, span = MISS_PDFS[self.miss_pdf]
+        u, wu = self._nodes[None, :], self._weights[None, :]
+        R = R[:, None]
+
+        r_lo = np.maximum(R - span * s_off, 0.0)
+        power = np.where(r_lo == 0.0, 2.0, 1.0)
+        r_a = r_lo + (R - r_lo) * u**power
+        w_a = (R - r_lo) * power * u ** (power - 1.0) * wu
+        r_b = R + span * s_off * u
+        w_b = span * s_off * wu
+
+        r = np.concatenate([r_a, r_b], axis=1)
+        w = np.concatenate([w_a, np.broadcast_to(w_b, r_b.shape)], axis=1)
+
+        w = w * kernel(r, R, s_off)
+        w /= w.sum(axis=1, keepdims=True)
+        return (w * self._sigma_1h(r, rs, rhos)).sum(axis=1)
+
+    def dsigma_miss(self, R, lgM200, c200, s_off):
+        """
+        Projected density contrast of the NFW with the centre offset by R_s, following
+        the pdf `miss_pdf` of scale `s_off` [Mpc/h]:
+
+            ds_miss(R) = 2/R^2 int_0^R R' Sigma_miss(R') dR' - Sigma_miss(R)
+
+        Sigma_miss is computed on a grid that includes `R`; the mean enclosed is the
+        cumulative integral of that grid.
+        """
+        R = np.atleast_1d(np.asarray(R, dtype=float))
+        rs, rhos = self._scales(lgM200, c200)
+
+        base = np.geomspace(self.R_GRID_MIN, R.max(), self.N_GRID)
+        grid = np.unique(np.concatenate([base, R]))
+        idx = np.searchsorted(grid, R)
+
+        sigma_miss = self._sigma_miss(grid, rs, rhos, s_off)
+
+        integrand = grid * sigma_miss
+        # [0, grid[0]]: Sigma_miss is flat towards the centre
+        cumulative = cumulative_simpson(integrand, x=grid, initial=0.0)
+        cumulative += 0.5 * grid[0] * integrand[0]
+        sigma_bar = 2.0 * cumulative / grid**2
+
+        return (sigma_bar - sigma_miss)[idx]
+
+    # ---------------------------
+    # 2 halo
+    # ---------------------------
+
+    def dsigma_2h(self, R, lgM200, b=None):
+        """projected density contrast of the 2-halo term, h*Msun/pc^2"""
+        if b is None:
+            b = self.bias_200(lgM200)
+        return b * self.dsigma_lin(R)
+
+    # ---------------------------
+    # total
+    # ---------------------------
+
+    def _params(self, theta):
+        """theta -> dict of the physical parameters, with c200 and b of the relations"""
+        p = dict(zip(self.params["delta_sigma"], theta))
+        if "c200" not in p:
+            p["c200"] = float(self.c_200(p["lgM200"]))
+        if self.secondhalo and "b" not in p:
+            p["b"] = float(self.bias_200(p["lgM200"]))
+        return p
+
+    def components(self, R, *theta):
+        """Terms of the profile (not weighted by pcc), as a dict"""
+        R = np.atleast_1d(np.asarray(R, dtype=float))
+        p = self._params(theta)
+
+        out = {"1h": self.dsigma_1h(R, p["lgM200"], p["c200"])}
+        if p["pcc"] < 1.0:
+            out["miss"] = self.dsigma_miss(R, p["lgM200"], p["c200"], p["s_off"])
+        if self.secondhalo:
+            out["2h"] = self.dsigma_2h(R, p["lgM200"], p["b"])
+        return out
+
+    def delta_sigma(self, R, *theta):
+        """
+        Args:
+            R (ndarray): projected radii, physical Mpc/h.
+            *theta: parameters in the order of `params['delta_sigma']`.
+        """
+        p = self._params(theta)
+        c = self.components(R, *theta)
+
+        total = p["pcc"] * c["1h"]
+        if "miss" in c:
+            total = total + (1.0 - p["pcc"]) * c["miss"]
+        if "2h" in c:
+            total = total + c["2h"]
+        return total
 
 
+models_dict = {
+    "NFW": NFW,
+}
 
+default_limits = {
+    "NFW": {
+        "lgM200": (10.0, 16.0),
+        "c200": (1.0, 20.0),
+        "pcc": (0.01, 1.0),
+        "s_off": (0.001, 1.0),  # Mpc/h
+        "b": (0.1, 20.0),
+    },
+}
 
-#
-#class NFWFull:
-#    def __init__(self, redshift, miss_pdf = rayleigh_pdf):
-#        self.redshift : float = redshift
-#        self.rho_c : float = cosmo.critical_density(redshift).to('M_sun/Mpc^3').value
-#        self.miss_pdf = miss_pdf
-#
-#    def R_200(self, M200:float) -> float | list[float]:
-#        ''' R_200 in Mpc/h '''
-#        return (M200 * (3.0 / (4.0 * np.pi)) * 1.0 / (200.0 * self.rho_c))**(1/3)
-#
-#    def c_200(self, M200:float) -> float:
-#        ''' c_200 [adim]'''
-#        return concentration.concentration(M=M200, mdef='200c', z=self.redshift, model='diemer19')
-#
-#    def sigma_1h(self, R, M200, c200):
-#        eps = 1e-6
-#
-#        # if c200 is None:
-#            # c200 = self.c_200(M200)
-#
-#        deltac = (200.0/3.0) * ((c200**3) / (np.log(1.0 + c200) - (c200 / (1 + c200))))
-#
-#        r200 = self.R_200(M200)
-#        x = (R * c200) / r200
-#
-#        m1 = x < 1 - eps
-#        m2 = x > 1 + eps
-#        m3 = np.abs(x - 1) <= eps
-#
-#        jota  = np.zeros_like(R)
-#
-#        atanh = np.arctanh(np.sqrt((1.0 - x[m1]) / (1.0 + x[m1])))
-#        jota[m1] = (1.0 / (x[m1]**2 -1.0)) * (1.0 - (2.0 / np.sqrt(1.0 - x[m1]**2)) * atanh)
-#
-#        atan = np.arctan(np.sqrt((x[m2] - 1.0) / (1.0 + x[m2])))
-#        jota[m2] = (1.0 / (x[m2]**2 - 1.0)) * (1.0 - (2.0 / np.sqrt(x[m2]**2 - 1.0)) * atan)
-#
-#        jota[m3] = 1/3
-#
-#        rs_m = r200/c200 # Mpc/h
-#        kapak = (2.0 * rs_m * deltac * self.rho_c) * (1e-12) #Msun/pc^2
-#        # Units M_sun/pc2
-#        return kapak * jota
-#
-#    def dsigma_1h(self, R:np.ndarray[float], M200:float, c200) -> np.ndarray[float]:
-#        '''
-#        Projected density contrast of NFW density model.
-#        M200 in solar masses
-#        R in h^-1 Mpc
-#        '''
-#
-#        # if c200 is None:
-#            # c200 = self.c_200(M200)
-#
-#        deltac = (200.0/3.0) * (c200**3)/ (np.log(1.0 + c200) - c200 / (1.0 + c200))
-#
-#        r200 = self.R_200(M200)
-#        x = (R * c200) / r200
-#
-#        jota = np.zeros_like(x)
-#
-#        m1 = x<1.0
-#        m2 = x>1.0
-#        m3 = ~(m1|m2) #not (m1 or m2) => not(x<1 or x>1) => not(x!=1) => x==1.0
-#
-#        if np.any(m1):
-#            xm = x[m1]
-#            xm_sq = xm*xm
-#
-#            sqrt_term = np.sqrt(1.0 - xm_sq)
-#            atanh = np.arctanh(np.sqrt((1.0 - xm) / (1.0 + xm)))
-#
-#            jota[m1] = (
-#                (4.0 * atanh) / (xm_sq * sqrt_term)
-#                + (2.0 * np.log(xm / 2.0)) / xm_sq
-#                - 1.0 / (xm_sq - 1.0)
-#                + (2.0 * atanh) / ((xm_sq - 1.0) * sqrt_term)
-#            )
-#
-#        if np.any(m2):
-#            xm = x[m2]
-#            xm_sq = xm*xm
-#
-#            sqrt_term = np.sqrt(xm_sq - 1.0)
-#            atan = np.arctan(np.sqrt((xm - 1.0) / (1.0 + xm)))
-#
-#            jota[m2] = (
-#                (4.0 * atan) / (xm_sq * sqrt_term)
-#                + (2.0 * np.log(xm / 2.0)) / xm_sq
-#                - 1.0 / (xm_sq - 1.0)
-#                + (2.0 * atan) / ((xm_sq - 1.0) ** 1.5)
-#            )
-#
-#        if np.any(m3):
-#            jota[m3] = 2.0 * np.log(0.5) + 5.0 / 3.0
-#
-#        rs_m = r200/c200
-#        kapak = (2.0 * rs_m * deltac * self.rho_c) * (1e-12) # Msun/pc^2
-#
-#        return kapak * jota
-#
-#    def sigma_miss(self, R, M200, c200):
-#
-#        R = np.atleast_1d(R) # for compatibility with eli funcs
-#
-#        Ntheta = 100
-#        NRs = 100
-#
-#        # if c200 is None:
-#        # c200 = self.c_200(M200)
-#
-#        # if s_off is None:
-#        s_off = 0.4
-#            #s_off = tau * self.R_200(M200)
-#
-#        # --- integration grids ---
-#        theta = np.linspace(0, 2*np.pi, Ntheta)
-#        Rs = np.linspace(0, 5.0 * s_off, NRs)
-#
-#        Rg = R[:, None, None]
-#        Rsg = Rs[None, :, None]
-#        thetag = theta[None, None, :]
-#        Rtrue = np.sqrt(Rg**2 + Rsg**2 + 2.0 * Rg * Rsg * np.cos(thetag))
-#
-#        Sigma_vals = self.sigma_1h(Rtrue, M200=M200, c200=c200)
-#
-#        #angular average
-#        Sigma_theta = simpson(Sigma_vals, theta, axis=2) / (2.0 * np.pi)
-#
-#        #miscentering pdf
-#        P = self.miss_pdf(Rs, s_off)
-#
-#        Sigma_miss = simpson(Sigma_theta * P[None, :], Rs, axis=1)
-#
-#        return Sigma_miss
-#
-#
-#    def dsigma_miss(self, R, M200, c200):
-#
-#        num_x = 200
-#        x_grid = np.linspace(1e-5, R.max(), num_x)
-#
-#        integrand = x_grid * self.sigma_miss(x_grid, M200=M200, c200=c200)
-#        cumulative = cumulative_trapezoid(integrand, x_grid, initial=0.0)
-#        interp = np.interp(R, x_grid, cumulative)
-#
-#        Sigma_miss = self.sigma_miss(R, M200, c200=c200)
-#
-#        Sigma_bar = (2.0/R**2) * interp
-#        return Sigma_bar - Sigma_miss
-#
-#    def dsigma_2h(self, R, M200, c200):
-#        '''
-#        NFW contrast density from colossus
-#        units Msun/pc2
-#        '''
-#
-#        # if c200 is None:
-#            # c200 = self.c_200(M200)
-#
-#        b = bias.haloBias(M200, model='tinker10', z=self.redshift, mdef='200c')
-#        outer_term = profile_outer.OuterTermCorrelationFunction(z=self.redshift, bias=b)
-#        pNFW = profile_nfw.NFWProfile(M=M200, mdef='200c', z=self.redshift, c=c200, outer_terms=[outer_term])
-#
-#        # Outer term integrated up to 50Mpc (Luo et al. 2017, Niemic et al 2017)
-#        ds_out = pNFW.deltaSigmaOuter(R*1.e3, interpolate=False, interpolate_surface_density=False, accuracy=0.01, max_r_integrate=100e3)
-#        return ds_out/(1.e3**2)
-#
-#    def delta_sigma(self, R, M200, pcc):
-#
-#        c200 = self.c_200(M200)
-#
-#        ds_cen = self.dsigma_1h(R, M200=M200, c200=c200)
-#        ds_miss = self.dsigma_miss(R, M200=M200, c200=c200)
-#        ds_2h = self.dsigma_2h(R, M200, c200)
-#
-#        return pcc * ds_cen + (1.0 - pcc) * ds_miss + ds_2h
-
-
-# ==========================
-#  DENSITY MODELS FOR VOIDS
-# ==========================
-
-# class HSW(BaseModelFast):
-#     def density_contrast(self, r, dc, rs, a, b):
-#         return dc*(1-(r/rs)**a)/(1+r**b)
-
-# class B15(BaseModelFast):
-#     def density_contrast(self, r, dc, rs, rv, a, b):
-#         return dc*(1-(r/rs)**a)/(1+(r/rv)**b)
-
-# class ModifiedLW(BaseModelFast):
-#     def density_contrast(self, r, dc, dw, rw):
-#         rv = 1.0
-#         return np.where(r<rv, (dc-dw)*(1.0-(r/rv)**3), 0.0) + np.where(r<rw, dw, 0.0)
-
-
-# class TopHat(BaseModelFast):
-#     def density_contrast(self, r, dc, dw, rw):
-#         rv = 1.0
-#         return np.where(r<rv, dc-dw, 0.0) + np.where(r<rw, dw, 0.0)
-
-#     # easier to compute since is integrable
-#     def sigma(self, R, dc, dw, rw, sigma0=0.0):
-#         rv = 1.0
-#         return np.where(R<rv, (dc-dw)*np.sqrt(rv**2-R**2), 0.0) + np.where(R<rw, dw*np.sqrt(rw**2-R**2), 0.0) + sigma0
-
-#     def delta_sigma(self, R, dc, dw, rw):
-#         rv = 1.0
-#         I1 = np.where(R<rv, 1/3*(dc-dw)*(rv**3-(rv**2-R**2)**(3/2)), 1/3*(dc-dw)*rv**3)
-#         I2 = np.where(R<rw, 1/3*dw*(rw**3-(rw**2-R**2)**(3/2)), 1/3*dw*rw**3)
-
-#         return (2.0/R**2)*(I1+I2) - self.sigma(R, dc, dw, rw)
-
-# class Paz13(BaseModelFast):
-#     def density_contrast(self, r, S, Rs, P, W):
-#         x = np.log10(r/Rs)
-#         asym_gauss = np.where(r<Rs, np.exp(-S*x**2), np.exp(-W*x**2))
-
-#         Delta = 0.5*(erf(S*x)-1) + P*asym_gauss
-
-#         t1 = S*np.exp(-(S*x)**2)/(SQPI*r)
-#         t2 = (-2.0*P*x/r) * asym_gauss
-#         Delta_prime = t1+t2
-
-#         return Delta+1/3*r*Delta_prime
-
-# class THLogistic(BaseModelFast):
-#     def density_contrast(self, r, dc, dw, rw):
-#         k=15
-#         return (dc-dw)*(1.0-logistic(r, x0=1, k=k)) + dw*(1.0-logistic(r, x0=rw, k=k))
-
-# class ModLWLogistic(BaseModelFast):
-#     # not tested! weird values at r=rv
-#     def density_contrast(self, r, dc, dw, rw):
-#         rv = 1.0
-#         k=15
-#         return (dc-dw)*(1.0-(r/rv)**3)*(1.0-logistic(r, x0=rv, k=k)) + dw*(1.0-logistic(r, x0=rw, k=k))
-
-# models_dict = {
-#     'HSW':HSW(),
-#     'TH':TopHat(),
-#     'mLW':ModifiedLW(),
-#     'B15':B15(),
-# }
-# default_limits = {
-#     'HSW':{'dc':(-1.0,0.0),'rs':(0.5,5.0),'a':(1.0,15.0),'b':(1.0,15.0),'sigma0':(-0.5,0.5)},
-#     'B15':{'dc':(-1.0,0.0),'rs':(0.5,5.0),'rv':(0.5,5.0),'a':(1.0,15.0),'b':(1.0,15.0),'sigma0':(-0.5,0.5)},
-#     'TH':{'dc':(-1.0,0.0),'dw':(-0.5,0.5),'rw':(1.0,5.0),'sigma0':(-0.5,0.5)},
-#     'mLW':{'dc':(-1.0,0.0),'dw':(-0.5,0.5),'rw':(1.0,5.0),'sigma0':(-0.5,0.5)},
-# }
-# default_guess = {
-#     'HSW':(-0.7,0.9,3.0,6.0,0.0),
-#     'B15':(-0.7,0.9,1.0,3.0,6.0,0.0),
-#     'TH':(-0.7,0.2,2.5,0.0),
-#     'mLW':(-0.7,0.2,2.5,0.0),
-# }
+default_guess = {
+    "NFW": {
+        "lgM200": 13.0,
+        "c200": 5.0,
+        "pcc": 0.8,
+        "s_off": 0.1,
+        "b": 1.5,
+    },
+}
