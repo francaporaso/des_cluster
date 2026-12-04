@@ -7,13 +7,13 @@
 # cores used
 ncores = 32
 # iteration steps
-nit = 5000
+nit = 1000
 # chain walkers: for maximum cpu usage, set to double than ncores
 nwalkers = 64
 # burn in steps
-burn_in = 1000
+burn_in = 100
 # plot after running mcmc?
-do_plot = false
+do_plot = true
 # overwrite if the chain of the fit already exists in the file?
 overwrite = true
 # ===================================================================
@@ -28,8 +28,7 @@ ns = 0.96
 
 # NOTE: with h=1 astropy distances are in Mpc/h
 [cosmology.lcdm]
-# Flagship 2
-h = 0.67
+h = 1
 Om0 = 0.319
 Ode0 = 0.681
 # NOTE: colossus needs Ob0 > 0
@@ -58,8 +57,8 @@ m_nu = 0.0
 # ===================================================================
 [data]
 # profiles written by lensing/cg_monopole.py (or lensing/dsigma.py), one fit each
-folder = 'results/'
-pattern = 'lensing_cg_flagship_test_*.fits'
+folder = '~/des_cluster/results/'
+pattern = 'lensing_desy3_one_z010-034_lambda45-60_bin15log.fits'
 # or an explicit list (relative to folder), added to the pattern
 files = []
 # ===================================================================
@@ -83,9 +82,9 @@ models = ['NFW']
 # r_min = 0.1
 # r_max = 5.0
 # discard first % of iterations for parameter estimation
-discardp = 0.4
+discardp = 0.1
 # distribution to draw init pos and seed for rands
-pos_dist = 'gaussian' # | gaussian or uniform
+pos_dist = 'uniform' # | gaussian or uniform
 seed = 0
 
 # ----------------
@@ -94,30 +93,30 @@ seed = 0
 # weights do not need to add up to 1, emcee normalizes them
 [[fit.moves]]
 name = 'DESnookerMove'
-weight = 0.90
+weight = 0.0
 [[fit.moves]]
 name = 'StretchMove'
-weight = 0.01
+weight = 1
 [[fit.moves]]
 name = 'DEMove'
-weight = 0.09
+weight = 0.0
 
 # ---------------
 # Params limits and initial guess of the model: the ones that are not here are the
 # defaults of models.py (default_limits, default_guess)
 [fit.limits.NFW]
-# lgM200 = [10.0, 16.0] # log10 M200 [Msun/h]; the limits must be inside [9.0, 16.5]
-# c200 = [1.0, 20.0]
-# pcc = [0.01, 1.0] # fraction of well centred groups
-# s_off = [0.001, 1.0] # width of the offsets [Mpc/h]
-# b = [0.1, 20.0] # bias of the 2-halo term
+lgM200 = [12.0, 16.0] # log10 M200 [Msun/h]; the limits must be inside [9.0, 16.5]
+c200 = [1.0, 10.0]
+pcc = [0.01, 1.0] # fraction of well centred groups
+s_off = [0.001, 3.0] # width of the offsets [Mpc/h]
+b = [0.1, 10.0] # bias of the 2-halo term
 
 [fit.guess.NFW]
-# lgM200 = 13.0
-# c200 = 5.0
-# pcc = 0.8
-# s_off = 0.1
-# b = 1.5
+lgM200 = 13.0
+c200 = 5.0
+pcc = 0.8
+s_off = 0.1
+b = 1.5
 
 # ---------------
 # Params that are not fitted: name = value
@@ -132,7 +131,7 @@ weight = 0.09
 # mass definition of M200 and R200: '200c' | '200m'
 mdef = '200c'
 # 'free' (c200 is a parameter) or a colossus relation c(M, z): 'diemer19' | 'duffy08' | 'ishiyama21'...
-concentration = 'diemer19'
+concentration = 'free' #'diemer19'
 # distribution of the offsets: 'rayleigh' | 'gamma'
 miss_pdf = 'rayleigh'
 # add the 2-halo term
