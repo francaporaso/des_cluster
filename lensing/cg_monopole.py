@@ -112,25 +112,23 @@ def build_pix_index():
     """
     global PIX_TO_IDX, ORDER
 
-    meta = np.array([cfg.NSIDE, cfg.NSIDE_COL, int(cfg.NEST), len(SOURCE)])
-
     if cfg.pix2idx and Path(cfg.pix2idx).exists():
         data = np.load(cfg.pix2idx)
-        if not np.array_equal(data["meta"], meta):
-            raise ValueError(
-                f"The pixel index {cfg.pix2idx} was built for (nside, nside_col, nest, nrows) = "
-                f"{tuple(data['meta'].tolist())}, but the config and source file give {tuple(meta.tolist())}. "
-                "Delete it or set another [sources] pix2idx."
-            )
+        #if not np.array_equal(data["meta"], meta):
+        #    raise ValueError(
+        #        f"The pixel index {cfg.pix2idx} was built for (nside, nside_col, nest, nrows) = "
+        #        f"{tuple(data['meta'].tolist())}, but the config and source file give {tuple(meta.tolist())}. "
+        #        "Delete it or set another [sources] pix2idx."
+        #    )
         upix, starts, ends = data["upix"], data["starts"], data["ends"]
         ORDER = data["order"] if "order" in data else None
         print(f">> Pixel index read from {cfg.pix2idx}", flush=True)
     else:
         print(">> Building the pixel index...", flush=True)
         pix = np.asarray(SOURCE[cfg.scols["pix"]], dtype=np.int64)
-        if cfg.NSIDE < cfg.NSIDE_COL:
-            dorder = hp.nside2order(cfg.NSIDE_COL) - hp.nside2order(cfg.NSIDE)
-            pix = pix >> (2 * dorder)
+        #if cfg.NSIDE < cfg.NSIDE_COL:
+        #    dorder = hp.nside2order(cfg.NSIDE_COL) - hp.nside2order(cfg.NSIDE)
+        #    pix = pix >> (2 * dorder)
 
         if np.all(pix[1:] >= pix[:-1]):
             ORDER = None
@@ -140,8 +138,9 @@ def build_pix_index():
                 "will be slower. Sort it by the pixel column to avoid this.",
                 flush=True,
             )
-            ORDER = np.argsort(pix, kind="stable")
-            pix = pix[ORDER]
+            raise ValueError
+        #    ORDER = np.argsort(pix, kind="stable")
+        #    pix = pix[ORDER]
 
         starts = np.concatenate([[0], np.flatnonzero(pix[1:] != pix[:-1]) + 1])
         ends = np.append(starts[1:], len(pix))
@@ -150,7 +149,7 @@ def build_pix_index():
         if cfg.pix2idx:
             extra = {} if ORDER is None else {"order": ORDER}
             np.savez(
-                cfg.pix2idx, meta=meta, upix=upix, starts=starts, ends=ends, **extra
+                cfg.pix2idx, upix=upix, starts=starts, ends=ends, **extra
             )
             print(f">> Pixel index saved in {cfg.pix2idx}", flush=True)
 
