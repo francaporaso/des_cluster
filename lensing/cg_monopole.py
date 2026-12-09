@@ -223,7 +223,7 @@ def partial_profile(inp):
     idx = get_masked_idx_fast(psi, ra0, dec0, z0)
     if len(idx) == 0:
         zeros = np.zeros(cfg.NBINS)
-        return zeros, zeros, zeros, zeros
+        return zeros, zeros, zeros
 
     catdata = SOURCE[idx]
 
